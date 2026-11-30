@@ -108,7 +108,7 @@ export interface SendTurnRequest {
   conversation: ConversationHandle
   prompt: string
   /** Server-resolved local image paths. The browser never supplies these. */
-  localImages?: Array<{ path: string }>
+  localImages?: Array<{ path: string; id?: string; name?: string; mimeType?: string }>
   /** Stable product command id. This is an outbox identity, never a native Turn id. */
   clientCommandId?: string
   /** Turn-scoped source policy. It never mutates the shared conversation default. */

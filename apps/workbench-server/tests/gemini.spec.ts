@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CodyWorkGeminiRuntime, DEFAULT_ANTIGRAVITY_CLI_COMMAND, presentGeminiFailure } from '../src/runtime/gemini.js'
 import { CodyWorkTraeRuntime } from '../src/runtime/trae.js'
 import { createCodyWorkRuntimeRegistry, runtimeDescriptorViews } from '../src/runtime/registry.js'
@@ -53,7 +53,7 @@ describe('CodyWorkGeminiRuntime (Antigravity CLI ACP)', () => {
 
       const options = await runtime.getComposerOptions(context)
       expect(options.provider).toEqual({ type: 'gemini', label: 'Gemini (Antigravity)' })
-      expect(options.capabilities.append).toBe(true)
+      expect(options.capabilities.append).toBe(false)
       expect(options.skills.map(skill => skill.name)).toEqual(['fixture-review'])
       expect(await runtime.checkModelAccess()).toEqual({ installed: true, connected: true, modelReady: true })
 
@@ -75,6 +75,10 @@ describe('CodyWorkGeminiRuntime (Antigravity CLI ACP)', () => {
       expect(withSkill.events.filter(event => event.type === 'user.completed').map(event => event.data)).toEqual([
         { text: 'review this', skills },
       ])
+      const late = await runtime.sendTurn({ conversation, prompt: 'LATE_OUTPUT' })
+      expect(late.finalText).toBe('first chunk, last chunk')
+      expect(late.events.filter(event => event.type === 'assistant.delta' || event.type === 'turn.completed').map(event => event.type))
+        .toEqual(['assistant.delta', 'assistant.delta', 'turn.completed'])
     } finally {
       await runtime.close()
     }
@@ -108,7 +112,11 @@ describe('CodyWorkGeminiRuntime (Antigravity CLI ACP)', () => {
     context.instructionBundle = resolveInstructionBundle({ workspacePath: context.workspacePath, workspaceSession: true })
     try {
       const conversation = await runtime.createConversation({ context })
-      await expect(runtime.sendTurn({ conversation, prompt: 'NETWORK_REQUEST_FAILURE' })).rejects.toThrow('Internal error')
+      const onEvent = vi.fn()
+      await expect(runtime.sendTurn({ conversation, prompt: 'NETWORK_REQUEST_FAILURE', onEvent })).rejects.toThrow('Internal error')
+      expect(onEvent).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'turn.failed', data: expect.objectContaining({ retainOutboxForRetry: true }),
+      }))
       expect(initialized.has(conversation.nativeId)).toBe(false)
 
       const first = await runtime.sendTurn({ conversation, prompt: 'First user message' })
@@ -123,6 +131,64 @@ describe('CodyWorkGeminiRuntime (Antigravity CLI ACP)', () => {
       const replacement = await restored.createConversation({ context, conversationId: conversation.id })
       expect(replacement.nativeId).not.toBe(resumed.nativeId)
       expect((await restored.sendTurn({ conversation: replacement, prompt: 'New native session' })).finalText).toContain('Synthetic initialization instruction.')
+    } finally {
+      await Promise.all([runtime.close(), restored.close()])
+    }
+  })
+
+  it('restores native messages on resume and appends live turns after the recovered transcript', async () => {
+    const fixture = fileURLToPath(new URL('./fixtures/trae-acp-runtime.mjs', import.meta.url))
+    const runtime = new CodyWorkGeminiRuntime({
+      command: `"${process.execPath}" "${fixture}"`,
+      env: { CODY_FIXTURE_ACP_REPLAY_HISTORY: '1' },
+    })
+    const context = makeWorkspace()
+    const request = { context, conversationId: 'existing-gemini', nativeId: 'original-native' }
+    const transcript = async () => (await runtime.readConversationSnapshot(request)).events
+      .filter(event => event.type === 'user.completed' || event.type === 'assistant.completed')
+      .map(event => [event.type, event.data.text])
+    try {
+      const conversation = await runtime.resumeConversation(request)
+      const historical = [['user.completed', 'Native question'], ['assistant.completed', 'Native answer']]
+      expect(await transcript()).toEqual(historical)
+      await runtime.sendTurn({ conversation, prompt: 'Follow-up' })
+      const combined = [...historical, ['user.completed', 'Follow-up'], ['assistant.completed', 'TRAE_FIXTURE_OK']]
+      expect(await transcript()).toEqual(combined)
+      expect(await transcript()).toEqual(combined)
+    } finally {
+      await runtime.close()
+    }
+  })
+
+  it('keeps Antigravity image attachments across queueing, confirmation and native history replay', async () => {
+    const fixture = fileURLToPath(new URL('./fixtures/trae-acp-runtime.mjs', import.meta.url))
+    const context = makeWorkspace()
+    const imagePath = join(context.workspacePath, 'fixture')
+    writeFileSync(imagePath, 'synthetic image bytes')
+    const options = {
+      command: `"${process.execPath}" "${fixture}"`,
+      env: { CODY_FIXTURE_ACP_IMAGE_REPLAY: join(context.workspacePath, 'replay.txt') },
+      resolveHistoryImagePaths: vi.fn(() => [imagePath]),
+    }
+    const runtime = new CodyWorkGeminiRuntime(options)
+    const restored = new CodyWorkGeminiRuntime(options)
+    try {
+      const conversation = await runtime.createConversation({ context })
+      const result = await runtime.sendTurn({
+        conversation, prompt: '',
+        localImages: [{ path: imagePath, id: 'fixture-image', name: 'fixture.webp', mimeType: 'image/webp' }],
+      })
+      expect(result.finalText).toBe('IMAGE_RECEIVED')
+      expect(result.events.find(event => event.type === 'turn.activity')?.data.label).toBe('正在准备 Antigravity 请求')
+      for (const type of ['command.queued', 'user.completed']) {
+        expect(result.events.find(event => event.type === type)?.data).toMatchObject({ text: '', images: [imagePath] })
+      }
+      await runtime.close()
+
+      const request = { context, conversationId: conversation.id, nativeId: conversation.nativeId }
+      const snapshot = await restored.readConversationSnapshot(request)
+      expect(options.resolveHistoryImagePaths).toHaveBeenCalledWith(expect.objectContaining({ nativeId: conversation.nativeId }), ['fixture-image'])
+      expect(snapshot.events.find(event => event.type === 'user.completed')?.data).toEqual({ text: '', images: [imagePath] })
     } finally {
       await Promise.all([runtime.close(), restored.close()])
     }

@@ -1,5 +1,6 @@
 import * as acp from '@agentclientprotocol/sdk'
 import { Readable, Writable } from 'node:stream'
+import { readFileSync, writeFileSync } from 'node:fs'
 
 let nextSession = 1
 const sessions = new Map()
@@ -31,19 +32,30 @@ const app = acp.agent({ name: 'trae-acp-fixture' })
   }))
   .onRequest(acp.methods.agent.session.new, async ({ params, client }) => {
     const sessionId = `trae-fixture-${process.pid}-${nextSession++}`
-    sessions.set(sessionId, { cwd: params.cwd, cancelled: false, model: 'trae-fixture', appendRejected: false })
+    sessions.set(sessionId, { cwd: params.cwd, cancelled: false, model: 'trae-fixture' })
     await update(client, sessionId, { sessionUpdate: 'available_commands_update', availableCommands: [
       { name: 'fixture-review', description: 'Review fixture code' },
       { name: 'config', description: 'A built-in command' },
     ] })
     return { sessionId, configOptions: configOptions() }
   })
-  .onRequest(acp.methods.agent.session.load, ({ params }) => {
-    sessions.set(params.sessionId, { cwd: params.cwd, cancelled: false, model: 'trae-fixture', appendRejected: false })
+  .onRequest(acp.methods.agent.session.load, async ({ params, client }) => {
+    sessions.set(params.sessionId, { cwd: params.cwd, cancelled: false, model: 'trae-fixture' })
+    if (process.env.CODY_FIXTURE_ACP_REPLAY_HISTORY === '1') {
+      await update(client, params.sessionId, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Native question' } })
+      await update(client, params.sessionId, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '\n\n---\n\n首次会话背景与阅读指引（请先了解必要背景，再处理上面的用户消息）\n\nSynthetic workspace instructions' } })
+      await update(client, params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Native ' } })
+      await update(client, params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'answer' } })
+    }
+    if (process.env.CODY_FIXTURE_ACP_IMAGE_REPLAY) {
+      const text = readFileSync(process.env.CODY_FIXTURE_ACP_IMAGE_REPLAY, 'utf8')
+      await update(client, params.sessionId, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text } })
+      await update(client, params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'IMAGE_RECEIVED' } })
+    }
     return { configOptions: configOptions() }
   })
   .onRequest(acp.methods.agent.session.resume, ({ params }) => {
-    sessions.set(params.sessionId, { cwd: params.cwd, cancelled: false, model: 'trae-fixture', appendRejected: false })
+    sessions.set(params.sessionId, { cwd: params.cwd, cancelled: false, model: 'trae-fixture' })
     return { configOptions: configOptions() }
   })
   .onRequest(acp.methods.agent.session.list, () => ({ sessions: [{ sessionId: 'trae-saved-thread', title: 'Trae saved session', cwd: '/tmp' }] }))
@@ -54,16 +66,21 @@ const app = acp.agent({ name: 'trae-acp-fixture' })
     const session = sessions.get(params.sessionId)
     if (!session) throw new Error('Unknown fixture session')
     const text = params.prompt.find(item => item.type === 'text')?.text ?? ''
-    if (text.includes('REJECT_APPEND_ONCE') && !session.appendRejected) {
-      session.appendRejected = true
-      throw new Error('SESSION_BUSY')
-    }
     if (text.includes('NETWORK_REQUEST_FAILURE')) throw new Error('Connection failed: error sending request')
     await update(client, params.sessionId, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text } })
     if (text === 'Reply with exactly OK. Do not use tools or access files.') {
       await update(client, params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: process.env.CODY_FIXTURE_ACP_HEALTH_RESULT ?? 'OK' } })
+    } else if (process.env.CODY_FIXTURE_ACP_IMAGE_REPLAY && params.prompt.some(item => item.type === 'image')) {
+      const image = params.prompt.find(item => item.type === 'image')
+      if (image?.mimeType !== 'image/webp' || image.data !== Buffer.from('synthetic image bytes').toString('base64')) throw new Error('Invalid image block')
+      writeFileSync(process.env.CODY_FIXTURE_ACP_IMAGE_REPLAY, text)
+      await update(client, params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'IMAGE_RECEIVED' } })
     } else if (text.startsWith('/fixture-review ')) {
       await update(client, params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'FIXTURE_SKILL_OK' } })
+    } else if (text.includes('LATE_OUTPUT')) {
+      await update(client, params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'first chunk, ' } })
+      setTimeout(() => void update(client, params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'last chunk' } }), 200)
+      return { stopReason: 'end_turn' }
     } else if (text.includes('APPROVAL')) {
       const permission = await client.request(acp.methods.client.session.requestPermission, {
         sessionId: params.sessionId,

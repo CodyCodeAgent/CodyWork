@@ -3,7 +3,7 @@ import { type ComposerAttachment } from '@codycodeagent/cody-web-core/composer'
 import { randomUUID } from 'node:crypto'
 import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, extname, join } from 'node:path'
-import { DEFAULT_COMPOSER_IMAGE_POLICY, validateComposerImage } from '@codycodeagent/cody-web-core/composer'
+import { DEFAULT_COMPOSER_IMAGE_POLICY, isImageAttachment, validateComposerImage } from '@codycodeagent/cody-web-core/composer'
 import { WorkbenchDb, nowIso } from '../db/index.js'
 
 export type UploadedConversationImage = {
@@ -175,6 +175,13 @@ export class ConversationImageUploads {
   urlForPath(workspaceId: string, conversationId: string, path: string): string | null {
     const row = this.db.db.prepare('SELECT * FROM conversation_images WHERE workspace_id = ? AND conversation_id = ? AND file_path = ?').get(workspaceId, conversationId, path) as StoredConversationImage | undefined
     return row ? this.url(workspaceId, conversationId, row.id) : null
+  }
+
+  pathsForImages(workspaceId: string, conversationId: string, ids: readonly string[]): string[] {
+    return [...new Set(ids)].flatMap(id => {
+      const row = this.find(workspaceId, conversationId, id)
+      return row && isImageAttachment({ mimeType: row.mime_type }) && existsSync(row.file_path) ? [row.file_path] : []
+    })
   }
 
   removeConversation(workspaceId: string, conversationId: string): void {

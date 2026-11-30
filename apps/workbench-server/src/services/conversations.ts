@@ -17,6 +17,7 @@ import type {
   RuntimeComposerOptions,
   RuntimeConversationSnapshot,
   RuntimeDescriptorView,
+  SendTurnRequest,
   SubmitTurnResult,
   RuntimeSubmitMode,
 } from '../runtime/protocol.js'
@@ -591,7 +592,7 @@ export class ConversationService implements ConversationCommandGateway {
     mode: RuntimeSubmitMode = 'queue',
     settings?: ConversationSendSettings,
     requestedCommandId?: string,
-    localImages: Array<{ path: string }> = [],
+    localImages: SendTurnRequest['localImages'] = [],
   ): Promise<{ accepted: true; commandId: string }> {
     const row = this.requireConversation(workspaceId, conversationId)
     return this.submitCommand({
@@ -829,10 +830,12 @@ export class ConversationService implements ConversationCommandGateway {
   private async ensureHandle(row: ConversationRow): Promise<void> {
     const handle = this.handles.get(row.id)
     if (handle) {
-      // Forced Trae cancellation releases its one-session ACP process. Drop
+      // Forced ACP cancellation releases its one-session process. Drop
       // this product-side handle too, so the next operation restores the
       // native Session (or invokes the existing missing-session recovery).
-      const snapshot = row.runtime_type === 'trae' ? this.runtimeFor(row).sessionSnapshot?.(handle) : undefined
+      const snapshot = row.runtime_type === 'gemini' || row.runtime_type === 'trae'
+        ? this.runtimeFor(row).sessionSnapshot?.(handle)
+        : undefined
       if (snapshot !== null) return
       this.handles.delete(row.id)
       this.runtimeSubscriptions.get(row.id)?.()
