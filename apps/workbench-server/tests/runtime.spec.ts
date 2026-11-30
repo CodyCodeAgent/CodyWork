@@ -9,6 +9,7 @@ import { isWithinRoot, resolveEffectivePolicy, resolveInstructionBundle } from '
 import { WORKBENCH_RUNTIME_PROTOCOL_VERSION, type RuntimeEvent } from '../src/runtime/protocol.js'
 import { CodyWorkCodexRuntime } from '../src/runtime/codex.js'
 import { CodyWorkTraeRuntime, presentTraeFailure } from '../src/runtime/trae.js'
+import { AcpxSessionHost } from '@codycodeagent/cody-web-core/acp'
 import { CODY_WEB_CORE_VERSION } from '@codycodeagent/cody-web-core/runtime'
 import { createConversationState, reduceConversationEvents } from '@codycodeagent/cody-web-core/conversation'
 
@@ -445,23 +446,18 @@ describe('generic runtime protocol', () => {
       ...browserResult.events,
     ])
     expect(browserProjection.messages.find(message => message.id === `user:${browserCommandId}`)?.outbox).toBeUndefined()
-    const appendEvents: RuntimeEvent[] = []
-    const active = runtime.submitTurn({ conversation: first, prompt: 'LONG_RUNNING', onEvent: event => appendEvents.push(event) })
-    await vi.waitFor(() => expect(appendEvents.some(event => event.type === 'turn.started')).toBe(true))
-    const supplemental = runtime.submitTurn({ conversation: first, prompt: 'supplement the current task', mode: 'append', clientCommandId: 'append-command', onEvent: event => appendEvents.push(event) })
-    await expect(supplemental.started).resolves.toEqual({ threadId: first.nativeId, turnId: expect.any(String) })
+    const queueEvents: RuntimeEvent[] = []
+    const active = runtime.submitTurn({ conversation: first, prompt: 'LONG_RUNNING', clientCommandId: 'first-in-queue', onEvent: event => queueEvents.push(event) })
+    await active.started
+    const supplemental = runtime.submitTurn({ conversation: first, prompt: 'supplement the current task', mode: 'append', clientCommandId: 'append-command', onEvent: event => queueEvents.push(event) })
+    await expect(supplemental.started).resolves.toEqual({ threadId: first.nativeId, turnId: 'append-command' })
     await expect(supplemental.completed).resolves.toMatchObject({ conversation: first })
-    expect(appendEvents).toContainEqual(expect.objectContaining({ type: 'command.appended', itemId: 'append-command', data: { clientCommandId: 'append-command', delivery: 'acp_prompt' } }))
-    await expect(active.completed).resolves.toMatchObject({ conversation: first })
+    const firstCompleted = queueEvents.findIndex(event => event.type === 'turn.completed' && event.turnId === 'first-in-queue')
+    const secondStarted = queueEvents.findIndex(event => event.type === 'turn.started' && event.turnId === 'append-command')
+    expect(firstCompleted).toBeGreaterThan(-1)
+    expect(secondStarted).toBeGreaterThan(firstCompleted)
+    expect(queueEvents.some(event => event.type === 'command.appended')).toBe(false)
 
-    const fallbackEvents: RuntimeEvent[] = []
-    const activeForFallback = runtime.submitTurn({ conversation: first, prompt: 'LONG_RUNNING', onEvent: event => fallbackEvents.push(event) })
-    await vi.waitFor(() => expect(fallbackEvents.some(event => event.type === 'turn.started')).toBe(true))
-    const supplementalFallback = runtime.submitTurn({ conversation: first, prompt: 'REJECT_APPEND_ONCE', mode: 'append', clientCommandId: 'append-fallback', onEvent: event => fallbackEvents.push(event) })
-    await expect(supplementalFallback.completed).resolves.toMatchObject({ conversation: first })
-    expect(fallbackEvents).toContainEqual(expect.objectContaining({ type: 'command.requeued', itemId: 'append-fallback', data: expect.objectContaining({ reason: expect.stringContaining('已转入队列') }) }))
-    expect(fallbackEvents).toContainEqual(expect.objectContaining({ type: 'command.bound', itemId: 'append-fallback' }))
-    await expect(activeForFallback.completed).resolves.toMatchObject({ conversation: first })
     const cancelledEvents: RuntimeEvent[] = []
     const cancellable = runtime.submitTurn({ conversation: first, prompt: 'LONG_RUNNING', onEvent: event => cancelledEvents.push(event) })
     await vi.waitFor(() => expect(cancelledEvents.some(event => event.type === 'turn.started')).toBe(true))
@@ -473,19 +469,24 @@ describe('generic runtime protocol', () => {
     const hungEvents: RuntimeEvent[] = []
     const hung = runtime.submitTurn({ conversation: first, prompt: 'HANG_AFTER_CANCEL', onEvent: event => hungEvents.push(event) })
     await vi.waitFor(() => expect(hungEvents.some(event => event.type === 'turn.started')).toBe(true))
+    const queuedEventsOnClose: RuntimeEvent[] = []
+    const queued = runtime.submitTurn({ conversation: first, prompt: 'must not be dispatched after transport teardown', onEvent: event => queuedEventsOnClose.push(event) })
+    const rejected = expect(queued.completed).rejects.toThrow('ACP 会话已关闭')
     await expect(runtime.interrupt(first)).resolves.toEqual({ supported: true })
     await expect(hung.completed).resolves.toMatchObject({ conversation: first })
+    await rejected
+    expect(queuedEventsOnClose.map(event => event.type)).toEqual(['command.queued', 'command.failed'])
     expect(hungEvents.filter(event => event.type === 'turn.interrupted')).toHaveLength(1)
     expect(hungEvents.find(event => event.type === 'turn.interrupted')).toMatchObject({ data: { cause: 'cancel_timeout' } })
     expect(hungEvents.some(event => event.type === 'turn.failed')).toBe(false)
     await expect(runtime.resumeConversation({ conversationId: first.id, nativeId: first.nativeId, context })).resolves.toMatchObject({ id: first.id })
-    await expect(runtime.checkConnection()).resolves.toMatchObject({ runtimeVersion: 'traecli-acp', protocolVersion: WORKBENCH_RUNTIME_PROTOCOL_VERSION })
+    await expect(runtime.checkConnection()).resolves.toMatchObject({ runtimeVersion: 'trae-acpx', protocolVersion: WORKBENCH_RUNTIME_PROTOCOL_VERSION })
     await expect(runtime.getComposerOptions(context)).resolves.toMatchObject({
       provider: { type: 'trae', label: 'Trae ACP' },
       capabilities: {
         modelSelection: true, reasoning: false, structuredSkills: false,
         imageInput: true, nativeSessionList: true, planMode: false,
-        steer: false, append: true, questions: false, aiCodeReports: true,
+        steer: false, append: false, questions: false, aiCodeReports: true,
       },
       models: [expect.objectContaining({
         id: 'trae-fixture', isDefault: true, supportedReasoningEfforts: [],
@@ -505,7 +506,7 @@ describe('generic runtime protocol', () => {
     await expect(runtime.sendTurn({ conversation: first, prompt: 'NETWORK_REQUEST_FAILURE', onEvent: event => networkFailureEvents.push(event) }))
       .rejects.toThrow('Trae 模型网络连接失败')
     expect(networkFailureEvents.filter(event => event.type === 'turn.failed')).toEqual([
-      expect.objectContaining({ data: { error: expect.stringContaining('NO_PROXY'), code: 'trae_model_network_connection_failed' } }),
+      expect.objectContaining({ data: { error: expect.stringContaining('NO_PROXY'), code: 'trae_model_network_connection_failed', retainOutboxForRetry: true } }),
     ])
     await expect(runtime.sendTurn({ conversation: first, prompt: 'no synthetic reasoning', settings: { reasoningEffort: 'medium' } })).rejects.toThrow('未提供推理程度配置')
     await expect(runtime.sendTurn({ conversation: first, prompt: 'no synthetic plan', settings: { collaborationMode: 'plan' } })).rejects.toThrow('未提供 Plan 模式配置')
@@ -537,6 +538,33 @@ describe('generic runtime protocol', () => {
     expect(snapshot.events.some(event => event.type === 'assistant.delta')).toBe(true)
     await runtime.close()
     rmSync(root, { recursive: true, force: true })
+  })
+
+  it('force-stops an ACP turn when the cancellation notification cannot be sent', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'cody-acp-cancel-failure-'))
+    const fixture = fileURLToPath(new URL('./fixtures/trae-acp-runtime.mjs', import.meta.url))
+    const runtime = new CodyWorkTraeRuntime({ command: `${process.execPath} ${fixture}` })
+    const cancel = vi.spyOn(AcpxSessionHost.prototype, 'cancel').mockRejectedValueOnce(new Error('ACP transport disconnected'))
+    try {
+      const context = {
+        workspacePath: root,
+        instructionBundle: resolveInstructionBundle({ workspacePath: root, workspaceSession: true }),
+        effectivePolicy: resolveEffectivePolicy({ workspacePath: root, writableRoots: [root], shell: 'allowlist', approval: 'workbench' }),
+      }
+      const conversation = await runtime.createConversation({ context })
+      const turn = runtime.submitTurn({ conversation, prompt: 'HANG_AFTER_CANCEL' })
+      await turn.started
+      await runtime.interrupt(conversation)
+      const { events } = await turn.completed
+      expect(events.filter(event => ['turn.interrupted', 'turn.completed', 'turn.failed'].includes(event.type))).toEqual([
+        expect.objectContaining({ type: 'turn.interrupted', data: { stopReason: 'cancelled', cause: 'cancel_transport_unavailable' } }),
+      ])
+      expect(runtime.sessionSnapshot(conversation)).toBeNull()
+    } finally {
+      cancel.mockRestore()
+      await runtime.close()
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   it('presents normalized Trae transport failures as actionable network recovery', () => {

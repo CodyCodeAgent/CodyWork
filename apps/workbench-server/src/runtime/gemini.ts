@@ -1,16 +1,26 @@
 import { randomUUID } from 'node:crypto'
-import { accessSync, constants as fsConstants, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { accessSync, constants as fsConstants, existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
+import { isImageAttachment, materializeAttachmentText, parseAttachmentText } from '@codycodeagent/cody-web-core/composer'
 import {
-  AcpSessionHost,
+  AcpxSessionHost,
   splitAcpCommand,
-  type AcpPermissionOption,
-  type AcpSession,
+  type AcpxSession,
   type AcpSessionConfigOption,
-  type AcpSessionUpdate,
 } from '@codycodeagent/cody-web-core/acp'
-import { nowIso } from '../db/index.js'
+import {
+  closeAcpSession,
+  createAcpProductSession,
+  emitAcpUpdate,
+  executionCwd,
+  requestAcpPermission,
+  resolveAcpApproval,
+  restoreAcpMessages,
+  subscribeAcpEvents,
+  type AcpProductSession,
+} from './acpConversation.js'
+import { interruptAcpTurn, settlesWithin, submitAcpTurn, type PreparedAcpPrompt } from './acpTurn.js'
 import { discoverSkillDirectories } from '../services/skills.js'
 import type {
   ConversationHandle,
@@ -41,38 +51,20 @@ import { resolveEffectivePolicy, resolveInstructionBundle } from './policy.js'
 
 export const DEFAULT_ANTIGRAVITY_CLI_COMMAND = 'agy acp'
 export const DEFAULT_GEMINI_CLI_COMMAND = DEFAULT_ANTIGRAVITY_CLI_COMMAND
+const INITIAL_CONTEXT_SEPARATOR = '\n\n---\n\n首次会话背景与阅读指引（请先了解必要背景，再处理上面的用户消息）\n\n'
 
 export type GeminiOptions = {
   command?: string
   env?: NodeJS.ProcessEnv
+  resolveHistoryImagePaths?: (conversation: ConversationHandle, ids: readonly string[]) => string[]
   initialContext?: {
     isSent(conversation: ConversationHandle): boolean
     markSent(conversation: ConversationHandle): void
   }
 }
 
-type PendingApproval = { options: AcpPermissionOption[]; resolve: (optionId: string | null) => void }
-type ProductSession = {
-  handle: ConversationHandle
-  context: RuntimeContext
-  mode: RuntimePermissionMode
-  acp: AcpSession
-  initialContextSent: boolean
-  listeners: Set<(event: RuntimeEvent) => void>
-  events: RuntimeEvent[]
-  watermark: number
-  approvals: Map<string, PendingApproval>
-  running: Promise<unknown> | null
-  appendRuns: Set<Promise<unknown>>
-  activeTurnId?: string
-  suppressTurnApprovals?: boolean
-  forcedInterruptedTurns: Set<string>
-  forcedInterruptionResolvers: Map<string, () => void>
-  closed: boolean
-}
+type ProductSession = AcpProductSession & { initialContextSent: boolean }
 
-const CANCEL_NOTIFICATION_TIMEOUT_MS = 750
-const CANCEL_SETTLEMENT_TIMEOUT_MS = 1_500
 const GEMINI_AUTH_FAILURE = /(?:api[_ -]?key|unauthenticated|unauthorized|login required|401|403|permission_denied)/i
 const GEMINI_NETWORK_FAILURE = /(?:econnrefused|enotfound|etimedout|fetch failed|network|socket hang up|error sending request)/i
 const GEMINI_NOT_FOUND = /(?:enoent|not found|command not found)/i
@@ -103,58 +95,18 @@ export function presentGeminiFailure(error: unknown): { message: string; code?: 
   return { message: original }
 }
 
-function settlesWithin(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
-  return new Promise(resolve => {
-    const timer = setTimeout(() => resolve(false), timeoutMs)
-    void promise.then(
-      () => { clearTimeout(timer); resolve(true) },
-      () => { clearTimeout(timer); resolve(true) },
-    )
-  })
-}
-
-function executionCwd(context: RuntimeContext): string {
-  return realpathSync.native(context.demandPath ?? context.workspacePath)
-}
-
-function runtimeEvent(
-  session: ProductSession,
-  type: RuntimeEvent['type'],
-  data: Record<string, unknown> = {},
-  turnId?: string,
-  itemId?: string,
-): RuntimeEvent {
-  const atIso = nowIso()
-  return {
-    id: randomUUID(),
-    type,
-    threadId: session.handle.nativeId,
-    ...(turnId ? { turnId } : {}),
-    ...(itemId ? { itemId } : {}),
-    data,
-    conversationId: session.handle.id,
-    timestamp: atIso,
-    atIso,
-  }
-}
-
-function textContent(update: AcpSessionUpdate): string {
-  if (!('content' in update) || !update.content || Array.isArray(update.content) || update.content.type !== 'text') return ''
-  return update.content.text
-}
-
 function isSelectOption(option: AcpSessionConfigOption): option is Extract<AcpSessionConfigOption, { type: 'select' }> {
   return option.type === 'select'
 }
 
 function supportsImage(session: ProductSession): boolean {
-  return AcpSessionHost.supportsImage(session.acp)
+  return AcpxSessionHost.supportsImage(session.acp)
 }
 
 /**
  * Gemini CLI ACP runtime adapter.
  * Each attached CodyWork conversation owns an isolated `gemini --acp` process
- * via CodyWebCore's provider-neutral AcpSessionHost.
+ * via CodyWebCore's provider-neutral AcpxSessionHost.
  */
 function isExecutableFile(filePath: string): boolean {
   try {
@@ -183,7 +135,7 @@ function commandExistsInEnv(rawCommand: string, env: NodeJS.ProcessEnv): boolean
 
 export class CodyWorkGeminiRuntime implements CodyWorkRuntime {
   private readonly sessions = new Map<string, ProductSession>()
-  private readonly acp: AcpSessionHost
+  private readonly acp: AcpxSessionHost
   private readonly resolvedCommand: string
   private readonly resolvedEnv: NodeJS.ProcessEnv
 
@@ -202,7 +154,7 @@ export class CodyWorkGeminiRuntime implements CodyWorkRuntime {
     }
     const enrichedPath = searchPathEntries(baseEnv).join(delimiter)
     this.resolvedEnv = { ...baseEnv, PATH: enrichedPath }
-    this.acp = new AcpSessionHost({
+    this.acp = new AcpxSessionHost({
       command: this.resolvedCommand,
       env: {
         ...options.env,
@@ -236,7 +188,7 @@ export class CodyWorkGeminiRuntime implements CodyWorkRuntime {
   async checkModelAccess() {
     let installed = false
     let connected = false
-    let session: AcpSession | undefined
+    let session: AcpxSession | undefined
     let cwd: string | undefined
     try {
       this.assertCommandAvailable()
@@ -329,7 +281,7 @@ export class CodyWorkGeminiRuntime implements CodyWorkRuntime {
     return {
       bindingId: session.handle.id,
       threadId: session.handle.nativeId,
-      activeTurnId: session.activeTurnId ?? '',
+      activeTurnId: session.activeTurn?.id ?? '',
       pendingRequestCount: session.approvals.size,
       attached: true,
       runtimeAvailable: true,
@@ -338,7 +290,7 @@ export class CodyWorkGeminiRuntime implements CodyWorkRuntime {
   }
 
   subscribeConversation(conversation: ConversationHandle, listener: (event: RuntimeEvent) => void): () => void {
-    return this.listen(this.require(conversation), listener)
+    return subscribeAcpEvents(this.require(conversation), listener)
   }
 
   async listNativeThreads(request: ListNativeThreadsRequest): Promise<NativeThreadSummary[]> {
@@ -367,7 +319,7 @@ export class CodyWorkGeminiRuntime implements CodyWorkRuntime {
             && Boolean(session.acp.capabilities.loadSession || session.acp.capabilities.sessionCapabilities?.resume),
           planMode: false,
           steer: false,
-          append: true,
+          append: false,
           questions: false,
           aiCodeReports: false,
         },
@@ -438,66 +390,27 @@ export class CodyWorkGeminiRuntime implements CodyWorkRuntime {
 
   submitTurn(request: SendTurnRequest): SubmitTurnResult {
     const session = this.require(request.conversation)
-    if (request.mode === 'append' && session.running && session.activeTurnId) return this.submitAppend(session, request)
-    if (this.isBusy(session) && request.mode !== 'steer') {
-      const completed = this.whenIdle(session).then(() => this.sendTurn(request))
-      return {
-        clientCommandId: request.clientCommandId ?? randomUUID(),
-        started: completed.then(result => ({ threadId: result.conversation.nativeId, turnId: '' })),
-        completed,
-      }
-    }
-    const clientCommandId = request.clientCommandId ?? randomUUID()
-    const events: RuntimeEvent[] = []
-    const unsubscribe = this.listen(session, event => { events.push(event); request.onEvent?.(event) })
-    const started = Promise.resolve({ threadId: session.handle.nativeId, turnId: clientCommandId })
-    this.emit(session, runtimeEvent(session, 'command.queued', { clientCommandId, text: request.prompt }, undefined, clientCommandId))
-    this.emit(session, runtimeEvent(session, 'command.bound', { clientCommandId, nativeTurnId: clientCommandId }, clientCommandId, clientCommandId))
-    const completed = this.runTurn(session, request, events).finally(() => unsubscribe())
-    const running = completed.finally(() => { if (session.running === running) session.running = null })
-    void running.catch(() => undefined)
-    session.running = running
-    return { clientCommandId, started, completed }
+    return submitAcpTurn(this.acp, session, request, {
+      preparingLabel: '正在准备 Antigravity 请求',
+      prepare: turn => this.preparePrompt(session, turn),
+      presentFailure: presentGeminiFailure,
+    })
   }
 
   async interrupt(conversation: ConversationHandle): Promise<{ supported: boolean }> {
     const session = this.require(conversation)
-    const turnId = session.activeTurnId
-    let cancelDelivered = false
-    try {
-      cancelDelivered = await settlesWithin(this.acp.cancel(session.acp), CANCEL_NOTIFICATION_TIMEOUT_MS)
-    } catch {
-      cancelDelivered = false
-    }
-    if (!turnId || !this.isBusy(session)) return { supported: true }
-
-    const settled = cancelDelivered && await settlesWithin(this.whenIdle(session), CANCEL_SETTLEMENT_TIMEOUT_MS)
-    if (!settled && session.activeTurnId === turnId) {
-      this.forceInterrupt(session, turnId, cancelDelivered ? 'cancel_timeout' : 'cancel_transport_unavailable')
-    }
-    return { supported: true }
+    return interruptAcpTurn(this.acp, session, () => this.sessions.delete(session.handle.id))
   }
 
   releaseConversation(conversation: ConversationHandle): void {
     const session = this.sessions.get(conversation.id)
     if (!session) return
     this.sessions.delete(conversation.id)
-    void this.closeSession(session)
+    void closeAcpSession(this.acp, session).catch(() => undefined)
   }
 
   async respondApproval(conversation: ConversationHandle, approvalId: string, outcome: 'allowed-once' | 'rejected'): Promise<void> {
-    const session = this.require(conversation)
-    const pending = session.approvals.get(approvalId)
-    if (!pending) throw new Error('待处理的 Gemini CLI 授权请求不存在')
-    const selected = pending.options.find(option => outcome === 'allowed-once' ? option.kind === 'allow_once' : option.kind.startsWith('reject'))
-    session.approvals.delete(approvalId)
-    this.emit(session, runtimeEvent(session, 'approval.resolved', {
-      approvalId,
-      outcome,
-      nativeOutcome: selected ? 'selected' : 'cancelled',
-      ...(selected ? { optionId: selected.optionId } : {}),
-    }, session.activeTurnId))
-    pending.resolve(selected?.optionId ?? null)
+    resolveAcpApproval(this.require(conversation), approvalId, outcome, '待处理的 Gemini CLI 授权请求不存在')
   }
 
   async respondQuestion(_conversation: ConversationHandle, _requestId: string, _answer: unknown): Promise<void> {
@@ -505,40 +418,42 @@ export class CodyWorkGeminiRuntime implements CodyWorkRuntime {
   }
 
   async close(): Promise<void> {
-    await Promise.all([...this.sessions.values()].map(session => this.closeSession(session)))
+    await Promise.all([...this.sessions.values()].map(session => closeAcpSession(this.acp, session)))
     this.sessions.clear()
   }
 
   private async startSession(id: string, context: RuntimeContext, nativeId?: string): Promise<ConversationHandle> {
     this.assertCommandAvailable()
     const cwd = executionCwd(context)
-    let acp: AcpSession
+    let acp: AcpxSession
     try {
-      acp = await this.acp.open({ bindingId: id, cwd, timeoutMs: 20_000, ...(nativeId ? { sessionId: nativeId } : {}) })
+      acp = await this.acp.open({ bindingId: id, cwd, timeoutMs: 20_000, ...(nativeId ? { sessionId: nativeId, replayHistory: true } : {}) })
     } catch (error) {
       throw new Error(presentGeminiFailure(error).message)
     }
-    const handle = { id, nativeId: acp.sessionId, createdAt: nowIso() }
+    const existing = this.sessions.get(id)
+    if (existing?.acp === acp) return existing.handle
+    const base = createAcpProductSession(id, context, acp)
     const session: ProductSession = {
-      handle,
-      context,
-      mode: this.modeFromContext(context),
-      acp,
-      initialContextSent: Boolean(nativeId && this.options.initialContext?.isSent(handle)),
-      listeners: new Set(),
-      events: [],
-      watermark: 0,
-      approvals: new Map(),
-      running: null,
-      appendRuns: new Set(),
-      forcedInterruptedTurns: new Set(),
-      forcedInterruptionResolvers: new Map(),
-      closed: false,
+      ...base,
+      initialContextSent: Boolean(nativeId && this.options.initialContext?.isSent(base.handle)),
     }
+    restoreAcpMessages(session, acp.historyUpdates, nativeText => {
+      const separatorIndex = nativeText.indexOf(INITIAL_CONTEXT_SEPARATOR)
+      const visibleText = separatorIndex === -1 ? nativeText : nativeText.slice(0, separatorIndex)
+      const { text, attachments } = parseAttachmentText(visibleText)
+      const imageIds = attachments.filter(isImageAttachment).map(file => file.id)
+      const images = imageIds.length ? this.options.resolveHistoryImagePaths?.(session.handle, imageIds) : undefined
+      return {
+        text: materializeAttachmentText(text, attachments.filter(file => !isImageAttachment(file))),
+        ...(images?.length ? { images } : {}),
+      }
+    })
     this.sessions.set(id, session)
-    this.acp.subscribe(acp, update => this.onUpdate(session, update))
-    this.acp.setPermissionHandler(acp, request => this.requestPermission(session, request.options, request.toolCall))
-    return handle
+    this.acp.subscribe(acp, update => emitAcpUpdate(session, update, 'Gemini CLI 正在生成回复…'))
+    this.acp.setPermissionHandler(acp, request =>
+      requestAcpPermission(session, session.mode, request.options, request.toolCall))
+    return session.handle
   }
 
   private async createEphemeralSession(context: RuntimeContext): Promise<ProductSession> {
@@ -546,194 +461,44 @@ export class CodyWorkGeminiRuntime implements CodyWorkRuntime {
     return this.require(handle)
   }
 
-  private submitAppend(session: ProductSession, request: SendTurnRequest): SubmitTurnResult {
-    const clientCommandId = request.clientCommandId ?? randomUUID()
-    const activeTurnId = session.activeTurnId!
-    if (request.localImages?.length || request.settings?.model?.trim() || request.settings?.reasoningEffort || request.settings?.collaborationMode || request.settings?.skills?.length) {
-      return this.submitTurn({ ...request, mode: 'queue', clientCommandId })
+  private async preparePrompt(session: ProductSession, request: SendTurnRequest): Promise<PreparedAcpPrompt> {
+    if (request.localImages?.length && !supportsImage(session)) throw new Error('当前 Gemini CLI ACP 未声明图片 Prompt 能力')
+    const selected = request.settings?.skills ?? []
+    if (selected.length > 1) throw new Error('Gemini 每条消息可选择一个 Skill')
+    const skill = selected[0]
+    if (skill && !(await this.sessionSkills(session)).some(candidate => candidate.enabled && candidate.id === skill.path && candidate.name === skill.name)) {
+      throw new Error(`当前 Gemini 会话未发现 Skill「${skill.name}」，请确认后重试`)
     }
-    const events: RuntimeEvent[] = []
-    const unsubscribe = this.listen(session, event => { events.push(event); request.onEvent?.(event) })
-    this.emit(session, runtimeEvent(session, 'command.queued', { clientCommandId, text: request.prompt }, undefined, clientCommandId))
-    const started = Promise.resolve({ threadId: session.handle.nativeId, turnId: activeTurnId })
-    let append!: Promise<SendTurnResult>
-    const completed = (async () => {
-      try {
-        const prompt = this.acp.prompt(session.acp, [{ type: 'text', text: request.prompt }])
-        this.emit(session, runtimeEvent(session, 'command.appended', { clientCommandId, delivery: 'acp_prompt' }, activeTurnId, clientCommandId))
-        await prompt
-        this.emit(session, runtimeEvent(session, 'user.completed', { text: request.prompt }, activeTurnId, clientCommandId))
-        return { conversation: session.handle, finalText: this.finalText(events), events: [...events] }
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        this.emit(session, runtimeEvent(session, 'command.requeued', {
-          clientCommandId,
-          reason: `Gemini CLI 暂未接受追加，已转入队列：${reason}`,
-        }, undefined, clientCommandId))
-        session.appendRuns.delete(append)
-        return this.sendTurn({ ...request, mode: 'queue', clientCommandId })
-      } finally {
-        unsubscribe()
-      }
-    })()
-    append = completed.finally(() => { session.appendRuns.delete(append) })
-    session.appendRuns.add(append)
-    void append.catch(() => undefined)
-    return { clientCommandId, started, completed: append }
-  }
-
-  private isBusy(session: ProductSession): boolean {
-    return Boolean(session.running) || session.appendRuns.size > 0
-  }
-
-  private async whenIdle(session: ProductSession): Promise<void> {
-    while (session.running || session.appendRuns.size) {
-      await Promise.allSettled([...(session.running ? [session.running] : []), ...session.appendRuns])
+    if (request.settings?.reasoningEffort) throw new Error('当前 Gemini CLI ACP 未提供推理程度配置')
+    if (request.settings?.collaborationMode === 'plan') throw new Error('当前 Gemini CLI ACP 未提供 Plan 模式配置')
+    if (request.mode === 'steer') throw new Error('当前 Gemini CLI ACP 未提供引导当前 Turn 的能力；请使用排队发送')
+    if (request.settings?.model?.trim()) await this.setModel(session, request.settings.model.trim())
+    // Antigravity replays the text portion of a native prompt. Keep opaque image
+    // references there and deliver the actual image bytes in ACP image blocks.
+    const imageReferences = (request.localImages ?? []).flatMap(({ id, name, mimeType }) =>
+      id && name && mimeType ? [{ id, name, mimeType }] : [])
+    const original = parseAttachmentText(request.prompt)
+    const prompt = imageReferences.length
+      ? materializeAttachmentText(original.text, [...original.attachments, ...imageReferences])
+      : request.prompt
+    const instructions = session.initialContextSent ? '' : session.context.instructionBundle.systemInstructions
+    const promptText = instructions
+      ? `${prompt}${INITIAL_CONTEXT_SEPARATOR}${instructions}`
+      : prompt
+    return {
+      text: skill ? `/${skill.name} ${promptText}` : promptText,
+      ...(skill ? { skills: [skill] } : {}),
+      ...(instructions ? { onCompleted: () => this.markInitialContextSent(session) } : {}),
     }
   }
 
-  private async runTurn(session: ProductSession, request: SendTurnRequest, events: RuntimeEvent[]): Promise<SendTurnResult> {
-    const turnId = request.clientCommandId ?? randomUUID()
-    let started = false
-    session.activeTurnId = turnId
-    session.suppressTurnApprovals = request.executionProfile?.approvalPolicy === 'never' && request.executionProfile.permissionMode === 'read-only'
+  private markInitialContextSent(session: ProductSession): void {
+    session.initialContextSent = true
     try {
-      if (request.localImages?.length && !supportsImage(session)) throw new Error('当前 Gemini CLI ACP 未声明图片 Prompt 能力')
-      const selected = request.settings?.skills ?? []
-      if (selected.length > 1) throw new Error('Gemini 每条消息可选择一个 Skill')
-      const skill = selected[0]
-      if (skill && !(await this.sessionSkills(session)).some(candidate => candidate.enabled && candidate.id === skill.path && candidate.name === skill.name)) {
-        throw new Error(`当前 Gemini 会话未发现 Skill「${skill.name}」，请确认后重试`)
-      }
-      if (request.settings?.reasoningEffort) throw new Error('当前 Gemini CLI ACP 未提供推理程度配置')
-      if (request.settings?.collaborationMode === 'plan') throw new Error('当前 Gemini CLI ACP 未提供 Plan 模式配置')
-      if (request.mode === 'steer') throw new Error('当前 Gemini CLI ACP 未提供引导当前 Turn 的能力；请使用“追加到当前任务”')
-      if (request.settings?.model?.trim()) await this.setModel(session, request.settings.model.trim())
-      const instructions = session.initialContextSent ? '' : session.context.instructionBundle.systemInstructions
-      const promptText = instructions
-        ? `${request.prompt}\n\n---\n\n首次会话背景与阅读指引（请先了解必要背景，再处理上面的用户消息）\n\n${instructions}`
-        : request.prompt
-      const blocks: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = [
-        { type: 'text', text: skill ? `/${skill.name} ${promptText}` : promptText },
-      ]
-      for (const image of request.localImages ?? []) {
-        blocks.push({
-          type: 'image',
-          data: readFileSync(image.path).toString('base64'),
-          mimeType: image.path.endsWith('.png') ? 'image/png' : 'image/jpeg',
-        })
-      }
-      request.beforeStart?.()
-      this.emit(session, runtimeEvent(session, 'turn.started', {}, turnId))
-      this.emit(session, runtimeEvent(session, 'turn.activity', { label: '正在准备 Gemini CLI 请求…', details: ['已建立 ACP 会话', '正在提交提示词'] }, turnId))
-      this.emit(session, runtimeEvent(session, 'user.completed', {
-        text: request.prompt,
-        ...(skill ? { skills: [skill] } : {}),
-      }, turnId, turnId))
-      started = true
-      const interrupted = new Promise<{ kind: 'interrupted' }>(resolve => {
-        session.forcedInterruptionResolvers.set(turnId, () => resolve({ kind: 'interrupted' }))
-      })
-      const prompt = this.acp.prompt(session.acp, blocks).then(response => ({ kind: 'response' as const, response }))
-      const outcome = await Promise.race([prompt, interrupted])
-      const finalText = this.finalText(events)
-      if (outcome.kind === 'interrupted') return { conversation: session.handle, finalText, events: [...events] }
-      if (!session.forcedInterruptedTurns.has(turnId)) {
-        if (instructions && outcome.response.stopReason === 'end_turn' && !session.closed) {
-          session.initialContextSent = true
-          try {
-            this.options.initialContext?.markSent(session.handle)
-          } catch (error) {
-            console.error('[codywork] failed to persist Gemini session initialization:', error)
-          }
-        }
-        if (finalText) this.emit(session, runtimeEvent(session, 'assistant.completed', { text: finalText }, turnId, `assistant:${turnId}`))
-        this.emit(session, runtimeEvent(session, outcome.response.stopReason === 'cancelled' ? 'turn.interrupted' : 'turn.completed', { stopReason: outcome.response.stopReason }, turnId))
-      }
-      return { conversation: session.handle, finalText, events: [...events] }
+      this.options.initialContext?.markSent(session.handle)
     } catch (error) {
-      if (session.forcedInterruptedTurns.has(turnId)) {
-        return { conversation: session.handle, finalText: this.finalText(events), events: [...events] }
-      }
-      const failure = presentGeminiFailure(error)
-      const eventData = { error: failure.message, ...(failure.code ? { code: failure.code } : {}) }
-      if (!started) this.emit(session, runtimeEvent(session, 'command.failed', eventData, turnId, turnId))
-      this.emit(session, runtimeEvent(session, 'turn.failed', eventData, turnId))
-      throw new Error(failure.message)
-    } finally {
-      session.forcedInterruptionResolvers.delete(turnId)
-      if (session.activeTurnId === turnId) {
-        session.activeTurnId = undefined
-        session.suppressTurnApprovals = undefined
-      }
+      console.error('[codywork] failed to persist Gemini session initialization:', error)
     }
-  }
-
-  private async requestPermission(session: ProductSession, options: AcpPermissionOption[], toolCall: unknown): Promise<string | null> {
-    if (session.suppressTurnApprovals) return options.find(option => option.kind === 'reject_once')?.optionId ?? null
-    if (session.mode === 'yolo') return options.find(option => option.kind === 'allow_once' || option.kind === 'allow_always')?.optionId ?? null
-    if (session.mode === 'read-only') return options.find(option => option.kind === 'reject_once' || option.kind === 'reject_always')?.optionId ?? null
-    const approvalId = randomUUID()
-    const selection = new Promise<string | null>(resolve => session.approvals.set(approvalId, { options, resolve }))
-    this.emit(session, runtimeEvent(session, 'approval.requested', { approvalId, toolCall, options }, session.activeTurnId))
-    const optionId = await selection
-    session.approvals.delete(approvalId)
-    return optionId
-  }
-
-  private async closeSession(session: ProductSession): Promise<void> {
-    if (session.closed) return
-    session.closed = true
-    for (const approval of session.approvals.values()) approval.resolve(null)
-    session.approvals.clear()
-    await this.acp.close(session.acp)
-  }
-
-  private onUpdate(session: ProductSession, update: AcpSessionUpdate): void {
-    const text = textContent(update)
-    const turnId = session.activeTurnId
-    if (turnId && session.forcedInterruptedTurns.has(turnId)) return
-    if (update.sessionUpdate === 'agent_message_chunk') {
-      this.emit(session, runtimeEvent(session, 'turn.activity', { label: 'Gemini CLI 正在生成回复…', details: ['正在接收模型输出'] }, turnId))
-      this.emit(session, runtimeEvent(session, 'assistant.delta', { text }, turnId, turnId ? `assistant:${turnId}` : undefined))
-    } else if (update.sessionUpdate === 'user_message_chunk' && !turnId) {
-      // The first live prompt echo can include onboarding and the native slash
-      // command. The Work event already records the original user message.
-      this.emit(session, runtimeEvent(session, 'user.completed', { text }, turnId, turnId))
-    } else if (update.sessionUpdate === 'agent_thought_chunk') {
-      this.emit(session, runtimeEvent(session, 'reasoning.delta', { text }, turnId, turnId ? `reasoning:${turnId}` : undefined))
-    } else if (update.sessionUpdate === 'tool_call') {
-      this.emit(session, runtimeEvent(session, 'tool.started', { ...update }, turnId))
-    } else if (update.sessionUpdate === 'tool_call_update') {
-      this.emit(session, runtimeEvent(session, update.status === 'completed' ? 'tool.completed' : 'tool.updated', { ...update }, turnId))
-    }
-  }
-
-  private emit(session: ProductSession, event: RuntimeEvent): void {
-    session.events.push(event)
-    session.watermark++
-    for (const listener of session.listeners) listener(event)
-  }
-
-  private forceInterrupt(session: ProductSession, turnId: string, cause: 'cancel_timeout' | 'cancel_transport_unavailable'): void {
-    if (session.forcedInterruptedTurns.has(turnId)) return
-    session.forcedInterruptedTurns.add(turnId)
-    session.forcedInterruptionResolvers.get(turnId)?.()
-    for (const approval of session.approvals.values()) approval.resolve(null)
-    session.approvals.clear()
-    this.emit(session, runtimeEvent(session, 'turn.interrupted', { stopReason: 'cancelled', cause }, turnId))
-    this.sessions.delete(session.handle.id)
-    session.closed = true
-    this.acp.terminate(session.acp)
-  }
-
-  private listen(session: ProductSession, listener: (event: RuntimeEvent) => void): () => void {
-    session.listeners.add(listener)
-    return () => session.listeners.delete(listener)
-  }
-
-  private finalText(events: RuntimeEvent[]): string {
-    return events.filter(event => event.type === 'assistant.delta').map(event => String(event.data.text ?? '')).join('')
   }
 
   private require(conversation: ConversationHandle): ProductSession {
@@ -748,14 +513,6 @@ export class CodyWorkGeminiRuntime implements CodyWorkRuntime {
     const session = this.sessions.get(id)
     if (!session) throw new Error('Gemini CLI conversation runtime is not available')
     return session
-  }
-
-  private modeFromContext(context: RuntimeContext): RuntimePermissionMode {
-    return context.effectivePolicy.approval === 'none'
-      ? 'yolo'
-      : context.effectivePolicy.writableRoots.length
-        ? 'workspace-write'
-        : 'read-only'
   }
 
   private models(options: AcpSessionConfigOption[]): RuntimeComposerOptions['models'] {

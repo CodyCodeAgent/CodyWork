@@ -1,5 +1,5 @@
 import type { ConversationPermissionMode } from '../db/index.js'
-import type { RuntimeSubmitMode } from '../runtime/protocol.js'
+import type { RuntimeSubmitMode, SendTurnRequest } from '../runtime/protocol.js'
 
 /** The source that admitted a command into the shared native Codex Thread. */
 export type ConversationCommandOrigin =
@@ -45,7 +45,7 @@ export type ConversationCommand = {
   submitMode?: RuntimeSubmitMode
   executionProfile?: ConversationExecutionProfile
   settings?: ConversationCommandSettings
-  localImages?: Array<{ path: string }>
+  localImages?: SendTurnRequest['localImages']
 }
 
 export type ConversationCommandReceipt = { accepted: true; commandId: string }

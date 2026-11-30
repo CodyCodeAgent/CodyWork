@@ -13,13 +13,13 @@ export const RUNTIME_DEFINITIONS = Object.freeze({
   gemini: {
     id: 'gemini',
     label: 'Gemini (Antigravity)',
-    description: '每个会话使用独立 Antigravity CLI ACP 进程（agy acp）；支持与 Codex 自由切换与会话迁移。',
+    description: '通过 acpx 连接 Antigravity CLI（agy acp），支持会话迁移。',
     capabilities: {},
   },
   trae: {
     id: 'trae',
     label: 'Trae ACP',
-    description: '每个会话使用独立 ACP Session；本地回放缓存仅用于页面恢复。',
+    description: '通过 acpx 连接 Trae ACP，页面可从本地回放缓存恢复。',
     capabilities: {
       cache: {
         kind: 'trae',

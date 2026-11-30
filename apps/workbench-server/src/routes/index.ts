@@ -352,6 +352,11 @@ function createRuntimeRegistry(ctx: AppContext): CodyWorkRuntimeRegistry {
         isSent: conversation => conversations.hasGeminiInitialContext(conversation),
         markSent: conversation => conversations.markGeminiInitialContext(conversation),
       },
+      resolveHistoryImagePaths: (conversation, ids) => {
+        const row = conversations.getById(conversation.id)
+        if (!row || row.native_id !== conversation.nativeId) return []
+        return imageUploads(ctx).pathsForImages(row.workspace_id, row.id, ids)
+      },
     }),
     trae: new CodyWorkTraeRuntime({ command: traeCommand }),
   })
@@ -1001,7 +1006,7 @@ function buildRoutes(ctx: AppContext) {
     // Retry uses the ids from the native manifest; ignore client-provided paths and URLs.
     const ids = [...new Set([...requested, ...parsed.attachments.map(file => file.id)])] as string[]
     const files = imageUploads(ctx).resolveAttachments(workspace.id, conversationId, ids)
-    const localImages = files.filter(isImageAttachment).map(file => ({ path: file.path! }))
+    const localImages = files.filter(isImageAttachment).map(({ path, id, name, mimeType }) => ({ path: path!, id, name, mimeType }))
     const prompt = materializeAttachmentText(parsed.text, files.filter(file => !isImageAttachment(file)))
     return conversationService(ctx).send(workspace.id, conversationId, prompt, mode, settings, clientCommandId, localImages)
   })
